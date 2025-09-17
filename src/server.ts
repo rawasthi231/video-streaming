@@ -6,20 +6,23 @@ import cookieParser from "cookie-parser";
 import swaggerJsdoc from "swagger-jsdoc";
 import swaggerUi from "swagger-ui-express";
 import fs from "fs";
-import path from "path";
+import { ENV, CONSTANTS } from "./infrastructure/config/env";
+import { createAuthRoutes } from "./api/routes/auth.routes";
 
-import { ENV, CONSTANTS } from "./config/env.js";
-import { logger } from "./config/logger.js";
-import { metricsMiddleware } from "./config/metrics.js";
-import { db } from "./config/database.js";
-import { redis } from "./config/redis.js";
-import { errorHandler, notFoundHandler } from "./middlewares/error-handler.js";
-import { concurrentUserMiddleware } from "./middlewares/concurrent-users.js";
-import { videoRoutes } from "./routes/video-routes.js";
-import { utilityRoutes } from "./routes/utility-routes.js";
-import { authRoutes } from "./routes/auth-routes.js";
-import { channelRoutes } from "./routes/channel-routes.js";
-import { userRoutes } from "./routes/user-routes.js";
+// Import infrastructure services
+import { PostgresDatabaseService } from "./infrastructure/adapters/postgres.adapter";
+import { RedisCacheService, InMemoryCacheService } from "./infrastructure/adapters/cache.adapter";
+import { WinstonLogger } from "./infrastructure/adapters/logger.adapter";
+
+// Import application bootstrap
+import { ApplicationBootstrap } from "./application/bootstrap";
+
+// Setup logger
+const logger = new WinstonLogger({
+  level: ENV.LOG_LEVEL || 'info',
+  service: 'video-streaming-api',
+  format: 'json',
+});
 
 // Create Express application
 const app = express();
@@ -97,12 +100,6 @@ app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 // Cookie parsing middleware
 app.use(cookieParser(ENV.COOKIE_SECRET));
 
-// Metrics middleware
-app.use(metricsMiddleware());
-
-// Concurrent user tracking middleware
-app.use(concurrentUserMiddleware());
-
 // Request ID middleware
 app.use((req, res, next) => {
   req.headers["x-request-id"] =
@@ -117,8 +114,8 @@ const swaggerOptions = {
     openapi: "3.0.0",
     info: {
       title: "Video Streaming Autoscale Demo API",
-      version: "1.0.0",
-      description: "A video streaming service with Kubernetes HPA autoscaling",
+      version: "2.0.0",
+      description: "A modular monolith video streaming service with Kubernetes HPA autoscaling",
       contact: {
         name: "Raghvendra Awasthi",
       },
@@ -138,7 +135,7 @@ const swaggerOptions = {
       },
     ],
   },
-  apis: ["./src/routes/*.ts"],
+  apis: ["./src/api/routes/*.ts"],
 };
 
 const specs = swaggerJsdoc(swaggerOptions);
@@ -158,34 +155,60 @@ app.use(
   })
 );
 
-// Note: Video streaming and static files are now handled by external services
-// HLS content is served by the Java video processing service
-// Frontend assets are served by the separate React frontend service
+// Initialize database and cache
+let db;
+let cache;
+
+if (ENV.NODE_ENV === 'production') {
+  db = new PostgresDatabaseService({
+    host: ENV.DB_HOST,
+    port: ENV.DB_PORT,
+    user: ENV.DB_USER,
+    password: ENV.DB_PASSWORD,
+    database: ENV.DB_NAME,
+  });
+  
+  cache = new RedisCacheService({
+    host: ENV.REDIS_HOST,
+    port: ENV.REDIS_PORT,
+    password: ENV.REDIS_PASSWORD,
+  });
+} else {
+  // Use in-memory implementations for development
+  db = new PostgresDatabaseService({
+    host: ENV.DB_HOST,
+    port: ENV.DB_PORT,
+    user: ENV.DB_USER,
+    password: ENV.DB_PASSWORD,
+    database: ENV.DB_NAME,
+  });
+  
+  cache = new InMemoryCacheService();
+}
+
+// Initialize application bootstrap
+const bootstrap = new ApplicationBootstrap(logger, db, cache);
+
+// Initialize API routes
+const authRoutes = createAuthRoutes(
+  bootstrap.getAuthController(),
+  bootstrap.getAuthMiddleware()
+);
 
 // API routes
 app.use(CONSTANTS.API_PREFIX + "/auth", authRoutes);
-app.use(CONSTANTS.API_PREFIX + "/users", userRoutes);
-app.use(CONSTANTS.API_PREFIX + "/channels", channelRoutes);
-app.use(CONSTANTS.API_PREFIX + "/videos", videoRoutes);
 
-// Utility routes (health, metrics, etc.)
-app.use("/", utilityRoutes);
-
-// Simple API status endpoint for the streamlined service
+// Simple API status endpoint
 app.get("/", (req, res) => {
   res.json({
-    service: "Video Streaming Auth API",
+    service: "Video Streaming API",
     version: "2.0.0",
     status: "active",
-    description: "Authentication and user management API for video streaming platform",
+    description: "Modular monolith video streaming platform API",
     endpoints: {
       docs: "/docs",
       health: "/health",
-      metrics: "/metrics",
-      auth: "/api/v1/auth",
-      users: "/api/v1/users", 
-      channels: "/api/v1/channels",
-      videos: "/api/v1/videos"
+      auth: CONSTANTS.API_PREFIX + "/auth",
     },
     externalServices: {
       videoProcessing: ENV.VIDEO_PROCESSOR_URL || "Not configured",
@@ -195,44 +218,79 @@ app.get("/", (req, res) => {
   });
 });
 
-// 404 handler
-app.use(notFoundHandler);
-
-// Global error handler (must be last)
-app.use(errorHandler);
-
-// Initialize database connections
-async function initializeDatabases(): Promise<void> {
+// Health check endpoint
+app.get("/health", async (req, res) => {
   try {
-    // Test PostgreSQL connection
     const dbHealthy = await db.healthCheck();
-    if (!dbHealthy) {
-      throw new Error('PostgreSQL connection failed');
+    const cacheHealthy = await cache.healthCheck();
+    
+    if (dbHealthy && cacheHealthy) {
+      res.status(200).json({
+        status: "healthy",
+        services: {
+          database: "connected",
+          cache: "connected",
+        },
+        timestamp: new Date().toISOString()
+      });
+    } else {
+      res.status(503).json({
+        status: "unhealthy",
+        services: {
+          database: dbHealthy ? "connected" : "disconnected",
+          cache: cacheHealthy ? "connected" : "disconnected",
+        },
+        timestamp: new Date().toISOString()
+      });
     }
-    logger.info('PostgreSQL connected successfully');
-
-    // Test Redis connection
-    const redisHealthy = await redis.healthCheck();
-    if (!redisHealthy) {
-      throw new Error('Redis connection failed');
-    }
-    logger.info('Redis connected successfully');
-
-    logger.info('All database connections initialized successfully');
   } catch (error) {
-    logger.error('Database initialization failed:', error);
-    throw error;
+    logger.error("Health check failed:", { error: error instanceof Error ? error : String(error) });
+    res.status(500).json({
+      status: "error",
+      message: "Failed to check service health",
+      timestamp: new Date().toISOString()
+    });
   }
-}
+});
+
+// 404 handler
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    error: {
+      code: "NOT_FOUND",
+      message: `Route ${req.method} ${req.originalUrl} not found`,
+    },
+    meta: {
+      timestamp: new Date().toISOString(),
+    },
+  });
+});
+
+// Global error handler
+app.use((err: Error, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  logger.error("Unhandled error:", { error: err, path: req.path });
+  
+  res.status(500).json({
+    success: false,
+    error: {
+      code: "INTERNAL_SERVER_ERROR",
+      message: "An unexpected error occurred",
+    },
+    meta: {
+      timestamp: new Date().toISOString(),
+    },
+  });
+});
 
 // Start server
 async function startServer(): Promise<void> {
   try {
-    // Initialize database connections
-    await initializeDatabases();
-
     // Ensure directories exist
     await ensureDirectories();
+    
+    // Initialize database connections
+    await bootstrap.initializeDatabases();
 
     // Start HTTP server
     const server = app.listen(ENV.PORT, () => {
@@ -243,7 +301,6 @@ async function startServer(): Promise<void> {
         endpoints: {
           api: `http://localhost:${ENV.PORT}${CONSTANTS.API_PREFIX}`,
           docs: `http://localhost:${ENV.PORT}/docs`,
-          metrics: `http://localhost:${ENV.PORT}/metrics`,
           health: `http://localhost:${ENV.PORT}/health`,
         },
       });
@@ -261,9 +318,7 @@ async function startServer(): Promise<void> {
 
         try {
           // Close database connections
-          await db.close();
-          await redis.close();
-          logger.info("Database connections closed successfully");
+          await bootstrap.shutdown();
         } catch (dbError) {
           logger.error("Error closing database connections", { error: dbError });
         }
